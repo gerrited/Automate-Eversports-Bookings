@@ -28,6 +28,7 @@ from backend.eversports import (
     PreparedBooking, SlotNotFound, book_session, cancel_booking, copy_prepared, fetch_upcoming_bookings,
     find_slot, prepare_booking,
 )
+from backend.core.heartbeat import record_finish, record_start
 from backend.core.schedule import class_date_for_run, compute_next_run
 from worker.email import send_booking_failure_email, send_admin_booking_failure_email, send_debug_cancel_failure_email, send_waitlist_notification
 from backend.models.push_subscription import PushSubscription
@@ -328,10 +329,16 @@ def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None
     if session_factory is None:
         session_factory = SessionLocal
 
+    clock = clock or Clock()
     now = _normalize_now(now)
     now_utc = now.astimezone(timezone.utc)
     db = session_factory()
     try:
+        try:
+            record_start(db, now_utc)
+        except Exception as exc:
+            db.rollback()
+            log.error("Heartbeat (Start) konnte nicht geschrieben werden: %s", exc)
         due_jobs = (
             db.query(BookingJob.id, BookingJob.next_run_at)
             .join(User, BookingJob.user_id == User.id)
@@ -361,6 +368,15 @@ def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None
                 log.error("Job %s: unhandled thread error — %s", futures[future], exc)
 
     _run_push_notifications(now, session_factory)
+
+    db = session_factory()
+    try:
+        # Ende in Echtzeit (nicht `now`): ein Lauf wartet ggf. auf die Öffnung
+        record_finish(db, max(now_utc, clock.now()), len(due_job_ids))
+    except Exception as exc:
+        log.error("Heartbeat (Ende) konnte nicht geschrieben werden: %s", exc)
+    finally:
+        db.close()
 
 
 def _run_push_notifications(now: datetime, session_factory) -> None:
