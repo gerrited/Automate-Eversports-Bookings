@@ -8,6 +8,7 @@ import logging
 import sys
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -22,11 +23,16 @@ from backend.models.booking_log import BookingLog
 from backend.models.user import User
 from backend.core.encryption import decrypt
 from backend.core.status import BookingStatus
-from backend.eversports import book_session, cancel_booking, fetch_upcoming_bookings
+from backend.eversports import (
+    PreparedBooking, book_session, cancel_booking, fetch_upcoming_bookings, find_slot, prepare_booking,
+)
 from backend.core.schedule import compute_next_run
 from worker.email import send_booking_failure_email, send_admin_booking_failure_email, send_debug_cancel_failure_email, send_waitlist_notification
 from backend.models.push_subscription import PushSubscription
 from worker.notifications import send_push_notifications
+from worker.punctual import (
+    CLAIM_LEAD, LOOKAHEAD, REFRESH_LEAD, REFRESH_TIMEOUT, Clock, book_with_retry, wait_until,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -63,9 +69,100 @@ def already_booked(db: Session, job: BookingJob, target_date: date) -> bool:
     )
 
 
-def process_job(job_id: str, now: datetime, session_factory, admin_emails: list[str]) -> None:
-    """Processes a single booking job in its own DB session. Designed to run in a thread."""
+def _target_date(job: BookingJob, scheduled_at: datetime) -> date:
+    """Leitet sich vom geplanten Lauf ab — bei Nachholläufen bleibt so das
+    ursprünglich gemeinte Kursdatum erhalten."""
+    return scheduled_at.astimezone(BERLIN).date() + timedelta(days=job.days_in_advance)
+
+
+def _booking_args(job: BookingJob, user: User, password: str, target_date: date) -> dict:
+    return {
+        "email": user.email,
+        "password": password,
+        "target_date": target_date,
+        "target_time": job.target_time.strftime("%H:%M"),
+        "facility_id": job.facility_id,
+        "class_name": job.class_name,
+        "event_type": job.event_type,
+    }
+
+
+@dataclass
+class _UpcomingRun:
+    """Vor der Öffnung vorbereiteter Lauf samt der Jobdaten, für die er gilt."""
+
+    scheduled_at: datetime
+    facility_id: str
+    class_name: str
+    prepared: PreparedBooking | None = None
+
+
+def _prepare_upcoming(job_id: str, now: datetime, session_factory, clock: Clock) -> _UpcomingRun | None:
+    """Bereitet einen gleich fälligen Job vor und kehrt kurz vor der Öffnung zurück.
+
+    None, wenn der Job nicht im Vorlauf liegt. Fehler werden nur geloggt: Der
+    Aufrufer holt die Vorbereitung dann zur Öffnung nach. Während des Wartens
+    ist weder eine DB-Session offen noch der Job gelockt.
+    """
+    db = session_factory()
+    try:
+        job = db.query(BookingJob).filter(BookingJob.id == job_id, BookingJob.enabled.is_(True)).first()
+        if job is None or job.next_run_at is None:
+            return None
+        scheduled_at = _as_utc(job.next_run_at)
+        if not now < scheduled_at <= now + LOOKAHEAD:
+            return None
+        upcoming = _UpcomingRun(scheduled_at, job.facility_id, job.class_name)
+        booking_args = None
+        try:
+            user = db.query(User).filter(User.id == job.user_id).one()
+            password = decrypt(user.encrypted_password, aad=user.eversports_user_id)
+            booking_args = _booking_args(job, user, password, _target_date(job, scheduled_at))
+        except Exception as exc:
+            log.warning("Job %s: Vorbereitung fehlgeschlagen — %s", job_id, exc)
+    finally:
+        db.close()
+
+    if booking_args is not None:
+        try:
+            upcoming.prepared = prepare_booking(**booking_args)
+            find_slot(upcoming.prepared)
+        except Exception as exc:
+            log.warning("Job %s: Vorbereitung fehlgeschlagen — %s", job_id, exc)
+
+    refresh_at = scheduled_at - REFRESH_LEAD
+    if upcoming.prepared is not None and clock.now() < refresh_at:
+        wait_until(refresh_at, clock)
+        try:
+            find_slot(upcoming.prepared, timeout=REFRESH_TIMEOUT)
+        except Exception as exc:
+            log.warning("Job %s: Kalender-Refresh fehlgeschlagen — %s", job_id, exc)
+
+    wait_until(scheduled_at - CLAIM_LEAD, clock)
+    return upcoming
+
+
+def _book_upcoming(job: BookingJob, booking_args: dict, upcoming: _UpcomingRun, clock: Clock) -> dict:
+    prepared = upcoming.prepared
+    if (upcoming.facility_id, upcoming.class_name) != (job.facility_id, job.class_name):
+        prepared = None  # Kurs während des Wartens geändert
+    if prepared is None:
+        wait_until(upcoming.scheduled_at, clock)
+        prepared = prepare_booking(**booking_args)
+    return book_with_retry(prepared, upcoming.scheduled_at, clock, job.id)
+
+
+def process_job(
+    job_id: str, now: datetime, session_factory, admin_emails: list[str], clock: Clock | None = None,
+) -> None:
+    """Processes a single booking job in its own DB session. Designed to run in a thread.
+
+    Überfällige Jobs laufen sofort, gleich fällige werden vorbereitet und
+    pünktlich zur Öffnung gebucht.
+    """
     now = _normalize_now(now)
+    clock = clock or Clock()
+    upcoming = _prepare_upcoming(job_id, now, session_factory, clock)
     db = session_factory()
     try:
         # Claim per Row-Lock: parallele Worker überspringen gelockte Jobs
@@ -91,12 +188,22 @@ def process_job(job_id: str, now: datetime, session_factory, admin_emails: list[
             return
 
         scheduled_at = _as_utc(job.next_run_at)
-        if scheduled_at > now:
-            return  # bereits von einem anderen Lauf weitergeschaltet
+        if scheduled_at > now and (upcoming is None or upcoming.scheduled_at != scheduled_at):
+            return  # von einem anderen Lauf weitergeschaltet oder vom Nutzer verschoben
 
-        # target_date leitet sich vom geplanten Lauf ab — bei Nachholläufen
-        # bleibt so das ursprünglich gemeinte Kursdatum erhalten
-        target_date = scheduled_at.astimezone(BERLIN).date() + timedelta(days=job.days_in_advance)
+        user = db.query(User).filter(User.id == job.user_id).first()
+        if user is None:
+            log.error("Job %s: user %s not found", job.id, job.user_id)
+            return
+        if not user.active:
+            log.info("Job %s: Nutzer ist inaktiv", job.id)
+            return
+
+        # Im Vorlauf liegt now vor dem geplanten Lauf. Ohne max() würde advance()
+        # denselben Termin erneut einplanen.
+        now = max(now, scheduled_at)
+
+        target_date = _target_date(job, scheduled_at)
         log.info("Job %s: due for %s (geplant %s)", job.id, target_date, scheduled_at)
 
         class_start = datetime.combine(target_date, job.target_time, tzinfo=BERLIN)
@@ -118,22 +225,13 @@ def process_job(job_id: str, now: datetime, session_factory, admin_emails: list[
             db.commit()
             return
 
-        user = db.query(User).filter(User.id == job.user_id).first()
-        if user is None:
-            log.error("Job %s: user %s not found", job.id, job.user_id)
-            return
-
         try:
             password = decrypt(user.encrypted_password, aad=user.eversports_user_id)
-            result = book_session(
-                email=user.email,
-                password=password,
-                target_date=target_date,
-                target_time=job.target_time.strftime("%H:%M"),
-                facility_id=job.facility_id,
-                class_name=job.class_name,
-                event_type=job.event_type,
-            )
+            booking_args = _booking_args(job, user, password, target_date)
+            if upcoming is not None:
+                result = _book_upcoming(job, booking_args, upcoming, clock)
+            else:
+                result = book_session(**booking_args)
             log_entry = BookingLog(
                 job_id=job.id,
                 target_date=target_date,
@@ -199,7 +297,7 @@ def process_job(job_id: str, now: datetime, session_factory, admin_emails: list[
         db.close()
 
 
-def run(now: datetime, session_factory=None) -> None:
+def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None:
     if session_factory is None:
         session_factory = SessionLocal
 
@@ -214,7 +312,7 @@ def run(now: datetime, session_factory=None) -> None:
             .filter(
                 BookingJob.enabled.is_(True),
                 User.active.is_(True),
-                or_(BookingJob.next_run_at.is_(None), BookingJob.next_run_at <= now_utc),
+                or_(BookingJob.next_run_at.is_(None), BookingJob.next_run_at <= now_utc + LOOKAHEAD),
             )
             .all()
         ]
@@ -226,7 +324,7 @@ def run(now: datetime, session_factory=None) -> None:
         db.close()
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = {executor.submit(process_job, jid, now, session_factory, admin_emails): jid for jid in due_job_ids}
+        futures = {executor.submit(process_job, jid, now, session_factory, admin_emails, clock): jid for jid in due_job_ids}
         for future in as_completed(futures):
             try:
                 future.result()
