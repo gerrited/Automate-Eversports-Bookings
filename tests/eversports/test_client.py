@@ -5,7 +5,7 @@ import pytest
 import requests
 
 from backend.core.status import BookingStatus
-from backend.eversports import PreparedBooking, book_prepared, find_slot, prepare_booking
+from backend.eversports import PreparedBooking, book_prepared, copy_prepared, find_slot, prepare_booking
 from backend.eversports.client import book_session, eversports_login
 from backend.eversports.errors import AuthFailed, BookingRejected, PlatformError, SlotNotFound
 
@@ -145,3 +145,16 @@ def test_book_prepared_order_fehler_ist_nicht_wiederholbar():
         with pytest.raises(PlatformError) as exc:
             book_prepared(_prepared(MagicMock(), bookable_item_id="u1"))
     assert not isinstance(exc.value, BookingRejected)
+
+
+def test_copy_prepared_teilt_weder_session_noch_slot():
+    session = requests.Session()
+    session.headers["X-Test"] = "1"
+    session.cookies.set("sid", "abc")
+    original = _prepared(session, bookable_item_id="u1")
+    copy = copy_prepared(original)
+    copy.bookable_item_id = "u2"
+    assert original.bookable_item_id == "u1"
+    assert copy.session is not session
+    assert copy.session.headers["X-Test"] == "1"
+    assert copy.session.cookies.get("sid") == "abc"

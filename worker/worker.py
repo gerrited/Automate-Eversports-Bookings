@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import sys
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -24,7 +25,8 @@ from backend.models.user import User
 from backend.core.encryption import decrypt
 from backend.core.status import BookingStatus
 from backend.eversports import (
-    PreparedBooking, book_session, cancel_booking, fetch_upcoming_bookings, find_slot, prepare_booking,
+    PreparedBooking, SlotNotFound, book_session, cancel_booking, copy_prepared, fetch_upcoming_bookings,
+    find_slot, prepare_booking,
 )
 from backend.core.schedule import compute_next_run
 from worker.email import send_booking_failure_email, send_admin_booking_failure_email, send_debug_cancel_failure_email, send_waitlist_notification
@@ -89,12 +91,47 @@ def _booking_args(job: BookingJob, user: User, password: str, target_date: date)
 
 @dataclass
 class _UpcomingRun:
-    """Vor der Öffnung vorbereiteter Lauf samt der Jobdaten, für die er gilt."""
+    """Vor der Öffnung vorbereiteter Lauf samt der Buchungsdaten, für die er gilt."""
 
     scheduled_at: datetime
-    facility_id: str
-    class_name: str
+    booking_args: dict | None = None
     prepared: PreparedBooking | None = None
+
+    def matches(self, booking_args: dict) -> bool:
+        """False, wenn sich der gewünschte Kurs während des Wartens geändert hat."""
+        return self.booking_args is not None and all(
+            self.booking_args[key] == booking_args[key]
+            for key in ("target_date", "target_time", "facility_id", "class_name")
+        )
+
+
+def _refresh_slot(prepared: PreparedBooking, deadline: datetime, clock: Clock, job_id: str) -> PreparedBooking:
+    """Ruft den Kalender erneut ab, wartet darauf aber höchstens bis `deadline`.
+
+    Das Timeout von requests gilt nur pro Lesevorgang. Deshalb läuft der Abruf in
+    einem eigenen Thread auf einer Kopie; kommt er zu spät, bleibt `prepared` gültig.
+    """
+    candidate = copy_prepared(prepared)
+    done = threading.Event()
+    errors: list[Exception] = []
+
+    def refresh() -> None:
+        try:
+            find_slot(candidate, timeout=REFRESH_TIMEOUT)
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=refresh, daemon=True).start()
+    if not clock.wait_for(done, (deadline - clock.now()).total_seconds()):
+        log.warning("Job %s: Kalender-Refresh zu langsam, nutze bekannten Slot", job_id)
+        return prepared
+    if errors:
+        log.warning("Job %s: Kalender-Refresh fehlgeschlagen — %s", job_id, errors[0])
+        if not isinstance(errors[0], SlotNotFound):
+            return prepared
+    return candidate
 
 
 def _prepare_upcoming(job_id: str, now: datetime, session_factory, clock: Clock) -> _UpcomingRun | None:
@@ -112,20 +149,19 @@ def _prepare_upcoming(job_id: str, now: datetime, session_factory, clock: Clock)
         scheduled_at = _as_utc(job.next_run_at)
         if not now < scheduled_at <= now + LOOKAHEAD:
             return None
-        upcoming = _UpcomingRun(scheduled_at, job.facility_id, job.class_name)
-        booking_args = None
+        upcoming = _UpcomingRun(scheduled_at)
         try:
             user = db.query(User).filter(User.id == job.user_id).one()
             password = decrypt(user.encrypted_password, aad=user.eversports_user_id)
-            booking_args = _booking_args(job, user, password, _target_date(job, scheduled_at))
+            upcoming.booking_args = _booking_args(job, user, password, _target_date(job, scheduled_at))
         except Exception as exc:
             log.warning("Job %s: Vorbereitung fehlgeschlagen — %s", job_id, exc)
     finally:
         db.close()
 
-    if booking_args is not None:
+    if upcoming.booking_args is not None:
         try:
-            upcoming.prepared = prepare_booking(**booking_args)
+            upcoming.prepared = prepare_booking(**upcoming.booking_args)
             find_slot(upcoming.prepared)
         except Exception as exc:
             log.warning("Job %s: Vorbereitung fehlgeschlagen — %s", job_id, exc)
@@ -133,19 +169,14 @@ def _prepare_upcoming(job_id: str, now: datetime, session_factory, clock: Clock)
     refresh_at = scheduled_at - REFRESH_LEAD
     if upcoming.prepared is not None and clock.now() < refresh_at:
         wait_until(refresh_at, clock)
-        try:
-            find_slot(upcoming.prepared, timeout=REFRESH_TIMEOUT)
-        except Exception as exc:
-            log.warning("Job %s: Kalender-Refresh fehlgeschlagen — %s", job_id, exc)
+        upcoming.prepared = _refresh_slot(upcoming.prepared, scheduled_at - CLAIM_LEAD, clock, job_id)
 
     wait_until(scheduled_at - CLAIM_LEAD, clock)
     return upcoming
 
 
 def _book_upcoming(job: BookingJob, booking_args: dict, upcoming: _UpcomingRun, clock: Clock) -> dict:
-    prepared = upcoming.prepared
-    if (upcoming.facility_id, upcoming.class_name) != (job.facility_id, job.class_name):
-        prepared = None  # Kurs während des Wartens geändert
+    prepared = upcoming.prepared if upcoming.matches(booking_args) else None
     if prepared is None:
         wait_until(upcoming.scheduled_at, clock)
         prepared = prepare_booking(**booking_args)

@@ -7,7 +7,7 @@ Schwester-Module parsing.py und classify.py.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -183,6 +183,17 @@ def prepare_booking(
         class_name=class_name,
         event_type=event_type,
     )
+
+
+def copy_prepared(prepared: PreparedBooking) -> PreparedBooking:
+    """Unabhängige Kopie mit eigener Session (gleiche Header und Cookies).
+
+    Für Zugriffe in einem zweiten Thread: requests.Session ist nicht threadsicher.
+    """
+    session = requests.Session()
+    session.headers.update(prepared.session.headers)
+    session.cookies.update(prepared.session.cookies)
+    return replace(prepared, session=session)
 
 
 def find_slot(prepared: PreparedBooking, timeout: float = TIMEOUT) -> None:

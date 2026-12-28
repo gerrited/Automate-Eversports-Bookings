@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -31,6 +32,10 @@ class Clock:
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
+
+    def wait_for(self, event: threading.Event, seconds: float) -> bool:
+        """False, wenn das Ereignis nicht innerhalb der Frist eintritt."""
+        return event.wait(max(0, seconds))
 
 
 def wait_until(moment: datetime, clock: Clock) -> None:

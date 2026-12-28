@@ -1,4 +1,5 @@
 import os
+import threading
 
 os.environ.setdefault("ENCRYPTION_KEY", os.urandom(32).hex())
 os.environ.setdefault("JWT_SECRET", "test-jwt-secret")
@@ -54,6 +55,7 @@ class FakeClock(Clock):
     def __init__(self, start: datetime):
         self.current = start.astimezone(timezone.utc)
         self.sleeps: list[float] = []
+        self.hang = False  # True: wait_for() läuft in den Timeout
 
     def now(self) -> datetime:
         return self.current
@@ -61,3 +63,9 @@ class FakeClock(Clock):
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.current += timedelta(seconds=seconds)
+
+    def wait_for(self, event: threading.Event, seconds: float) -> bool:
+        if self.hang:
+            self.sleep(seconds)
+            return False
+        return event.wait(5)

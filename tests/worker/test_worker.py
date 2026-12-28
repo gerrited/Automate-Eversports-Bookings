@@ -680,7 +680,7 @@ import requests
 from datetime import timedelta
 from types import SimpleNamespace
 
-from backend.eversports import BookingRejected
+from backend.eversports import BookingRejected, PreparedBooking, SlotNotFound
 from tests.worker.conftest import FakeClock
 
 T = _utc(DEFAULT_NEXT_RUN)
@@ -692,8 +692,11 @@ def lead(db_session, session_factory, mocker):
     """Worker startet um 17:59; der Job öffnet um 18:00. Eversports ist gemockt."""
     _user(db_session)
     clock = FakeClock(_utc(LEAD_START))
-    calls, prepare_times = [], []
-    prepared = SimpleNamespace(name="prepared")
+    calls, prepare_times, booked = [], [], []
+    prepared = PreparedBooking(
+        session=requests.Session(), facility_id="73041", target_date=date(2026, 4, 14),
+        target_time="18:00", class_name="CrossFit", event_type="class", bookable_item_id="u1",
+    )
 
     def fake_prepare(**kwargs):
         prepare_times.append(clock.now())
@@ -701,11 +704,12 @@ def lead(db_session, session_factory, mocker):
 
     def fake_book(_prepared):
         calls.append(clock.now())
+        booked.append(_prepared.bookable_item_id)
         return {"status": "success", "order_id": "ord", "event_type": "class"}
 
     mocker.patch("worker.worker.decrypt", return_value="pass")
     ns = SimpleNamespace(
-        clock=clock, calls=calls, prepare_times=prepare_times, prepared=prepared,
+        clock=clock, calls=calls, prepare_times=prepare_times, prepared=prepared, booked=booked,
         fake_prepare=fake_prepare, session_factory=session_factory,
         prepare=mocker.patch("worker.worker.prepare_booking", side_effect=fake_prepare),
         find_slot=mocker.patch("worker.worker.find_slot"),
@@ -821,6 +825,73 @@ def test_refresh_fehler_verhindert_buchung_nicht(db_session, lead):
     lead.run()
     assert lead.find_slot.call_args.kwargs["timeout"] == 3
     assert lead.calls == [T]
+
+
+def test_haengender_refresh_verzoegert_buchung_nicht(db_session, lead):
+    import threading
+    _job(db_session)
+    release = threading.Event()
+
+    def slow_refresh(prepared, **kwargs):
+        if lead.find_slot.call_count == 2:
+            release.wait(5)
+            prepared.bookable_item_id = "zu-spaet"
+
+    lead.find_slot.side_effect = slow_refresh
+    original_wait = lead.clock.wait_for
+
+    def wait_for(event, seconds):
+        lead.clock.hang = True
+        return original_wait(event, seconds)
+
+    lead.clock.wait_for = wait_for
+    try:
+        lead.run()
+    finally:
+        release.set()
+    assert lead.calls == [T]
+    assert lead.booked == ["u1"]
+
+
+def test_refresh_uebernimmt_neue_slot_id(db_session, lead):
+    _job(db_session)
+
+    def refresh(prepared, **kwargs):
+        if lead.find_slot.call_count == 2:
+            prepared.bookable_item_id = "u2"
+
+    lead.find_slot.side_effect = refresh
+    lead.run()
+    assert lead.booked == ["u2"]
+
+
+def test_refresh_ohne_slot_erzwingt_neue_suche(db_session, lead):
+    _job(db_session)
+
+    def refresh(prepared, **kwargs):
+        if lead.find_slot.call_count == 2:
+            prepared.bookable_item_id = None
+            raise SlotNotFound("weg")
+
+    lead.find_slot.side_effect = refresh
+    lead.run()
+    assert lead.booked == [None]
+
+
+def test_verschobener_kurstag_bei_gleichem_lauf_wird_neu_vorbereitet(db_session, lead):
+    # Di/4 Tage → Mi/5 Tage: next_run_at bleibt gleich, der Kurstag nicht
+    _job(db_session)
+
+    def apply(db):
+        job = db.query(BookingJob).one()
+        job.weekday, job.days_in_advance = 2, 5
+
+    _change_on_first_find_slot(lead, apply)
+    lead.run()
+
+    assert lead.prepare.call_count == 2
+    assert lead.prepare.call_args.kwargs["target_date"] == date(2026, 4, 15)
+    assert db_session.query(BookingLog).one().target_date == date(2026, 4, 15)
 
 
 def test_vorlauf_ohne_vorlauftage_gilt_als_verpasst(db_session, lead):
