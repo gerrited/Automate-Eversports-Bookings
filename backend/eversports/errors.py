@@ -21,6 +21,13 @@ class PlatformError(EversportsError):
     """HTTP- oder GraphQL-Fehler der Plattform (5xx, ExpectedErrors ohne bekannte Klassifikation)."""
 
 
+class BookingRejected(PlatformError):
+    """Eversports hat den Warenkorb ausdrücklich abgelehnt — es wurde nichts gebucht.
+
+    Nur deshalb darf der Versuch gefahrlos wiederholt werden.
+    """
+
+
 class MarkupDrift(EversportsError):
     """Erwartete HTML-Struktur nicht gefunden — Eversports hat das Markup geändert.
 

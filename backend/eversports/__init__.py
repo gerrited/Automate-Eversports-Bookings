@@ -5,5 +5,5 @@ from backend.eversports.client import (
     _cancel_with_session, _resolve_facility_id,
 )
 from backend.eversports.errors import (
-    AuthFailed, EversportsError, MarkupDrift, PlatformError, SlotNotFound,
+    AuthFailed, BookingRejected, EversportsError, MarkupDrift, PlatformError, SlotNotFound,
 )

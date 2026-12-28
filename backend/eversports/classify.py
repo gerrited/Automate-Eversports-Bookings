@@ -11,7 +11,10 @@ already-Prüfung läuft VOR der full-Prüfung über alle Messages.
 from enum import Enum, auto
 
 _ALREADY_KEYWORDS = ("already", "bereits")
-_FULL_KEYWORDS = ("fully booked", "fully_booked", "ausgebucht", "sold out", "no spots")
+_FULL_KEYWORDS = (
+    "fully booked", "fully_booked", "ausgebucht", "sold out", "no spots",
+    "maximum number of participants",
+)
 
 
 class CartOutcome(Enum):

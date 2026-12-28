@@ -14,7 +14,7 @@ import requests
 
 from backend.core.status import BookingStatus
 from backend.eversports.classify import CartOutcome, classify_cart_errors
-from backend.eversports.errors import AuthFailed, PlatformError, SlotNotFound
+from backend.eversports.errors import AuthFailed, BookingRejected, PlatformError, SlotNotFound
 from backend.eversports.parsing import extract_facility_id, parse_calendar_slots, parse_upcoming_bookings
 
 log = logging.getLogger(__name__)
@@ -241,7 +241,7 @@ def book_session(
         if outcome is CartOutcome.SLOT_FULL:
             join_waitlist(session, bookable_item_id)
             return {"status": BookingStatus.WAITLIST, "order_id": None, "event_type": matched_event_type, "_session": session}
-        raise PlatformError(f"Cart creation failed: {'; '.join(messages)}")
+        raise BookingRejected(f"Cart creation failed: {'; '.join(messages)}")
 
     cart_id = cart_result["id"]
 
