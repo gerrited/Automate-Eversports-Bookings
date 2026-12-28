@@ -5,10 +5,13 @@ os.environ.setdefault("JWT_SECRET", "test-jwt-secret")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 os.environ.setdefault("FRONTEND_URL", "http://localhost:5173")
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from backend.db import Base
+from worker.punctual import Clock
 
 
 # Standard: SQLite-Datei (Worker-Threads brauchen mehrere Connections).
@@ -43,3 +46,18 @@ def db_session(engine):
 @pytest.fixture(scope="function")
 def session_factory(engine):
     return sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+class FakeClock(Clock):
+    """Uhr ohne echtes Warten: sleep() stellt sie vor."""
+
+    def __init__(self, start: datetime):
+        self.current = start.astimezone(timezone.utc)
+        self.sleeps: list[float] = []
+
+    def now(self) -> datetime:
+        return self.current
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.current += timedelta(seconds=seconds)
