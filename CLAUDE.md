@@ -22,6 +22,11 @@ Diese Regeln müssen bei Änderungen erhalten bleiben:
 * Gleich fällige Jobs bereitet der Worker **ohne DB-Lock und ohne offene Session** vor (Login, Kurssuche), claimt sie erst 2 s vor `next_run_at` und bucht pünktlich. Beim Claim werden Job und Nutzer neu geprüft; Änderungen während des Wartens gewinnen.
 * Nach jedem Verarbeitungsversuch (Erfolg, Fehler, already_booked, verpasst) wird `next_run_at` weitergeschaltet, und zwar mit `compute_next_run(after=max(now, scheduled_at))`. Mit `now` allein würde ein Lauf im Vorlauf denselben Termin erneut einplanen.
 * Ein Slot wird genau einmal versucht. Ein Versuch umfasst bei gleich fälligen Jobs Wiederholungen bis 20 s nach der Öffnung, aber nur bei `BookingRejected` und `SlotNotFound`. Bestellung, HTTP-Fehler und Timeouts werden **nie** wiederholt (Gefahr von Doppelbuchungen).
+* Der Kurstag eines Laufs wird nur über `class_date_for_run()` (`backend/core/schedule.py`) abgeleitet (Worker und Job-Vorschau `next_class_date`).
+
+### Worker-Heartbeat
+
+* Jeder Worker-Lauf schreibt Start/Ende in `worker_heartbeats` (`backend/core/heartbeat.py`); Fehler dabei dürfen Buchungen nie verhindern. Der Backend-Watchdog (`backend/main.py`, alle 5 Min) mailt aktiven Admins einmal pro Ausfall, wenn > 35 Min kein Start; der Claim läuft per bedingtem UPDATE auf `alert_sent_at` (mehrere Replikas). Tests setzen `WORKER_WATCHDOG_INTERVAL_SECONDS=0`.
 
 ### Status & Verschlüsselung
 
@@ -107,3 +112,4 @@ Neue E-Mails: Template unter `backend/templates/email/` oder `worker/templates/e
 | `FRONTEND_URL` | ✓ | CORS-Origin, z.B. `http://localhost:5173` |
 | `RESEND_API_KEY` | — | E-Mail-Versand via Resend (optional, ohne keine E-Mails) |
 | `FROM_EMAIL` | — | Absender-Adresse für E-Mails (optional) |
+| `WORKER_WATCHDOG_INTERVAL_SECONDS` | — | Backend: Intervall der Heartbeat-Prüfung (Default 300, `0` = aus) |

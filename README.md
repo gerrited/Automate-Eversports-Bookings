@@ -169,7 +169,7 @@ Example: class on **Thursday 18:00**, booking opens **4 days** before → the jo
 
 ### 3. Worker run (every 15 minutes, one minute before the quarter hour)
 
-1. Select all enabled jobs of active users with `next_run_at <= now + 90 s`. Jobs that are about to open are prepared first (login, slot lookup) without holding a lock. Every job is claimed with `FOR UPDATE SKIP LOCKED` (PostgreSQL), so overlapping runs never process the same job twice.
+1. Record a heartbeat (`worker_heartbeats`), then select all enabled jobs of active users with `next_run_at <= now + 90 s`. Jobs that are about to open are prepared first (login, slot lookup) without holding a lock. Every job is claimed with `FOR UPDATE SKIP LOCKED` (PostgreSQL), so overlapping runs never process the same job twice.
 2. Derive `target_date` from the **scheduled** run (`next_run_at`), never from `now`. Missed runs are caught up as long as the class is still in the future.
 3. Skip the slot if a terminal log (`success` / `waitlist`) already exists for that date.
 4. Book: login → find the slot in the facility calendar → create cart → confirm order.
@@ -180,6 +180,8 @@ Example: class on **Thursday 18:00**, booking opens **4 days** before → the jo
 7. **Always** advance `next_run_at` after an attempt — each slot is tried exactly once (including the retries above).
 
 Jobs are processed in parallel (thread pool, up to 30 workers). Afterwards the worker sends push reminders for upcoming appointments of users with a push subscription.
+
+**Heartbeat & watchdog:** every run writes its start and end into `worker_heartbeats`. Admins see the status on the *All jobs* tab. The backend checks every 5 minutes (`WORKER_WATCHDOG_INTERVAL_SECONDS`) and e-mails all active admins once if no run has started for more than 35 minutes; the next run resets the alarm.
 
 ### 4. Calendar feed
 
@@ -423,6 +425,7 @@ kubectl create job --from=cronjob/eversports-booking-tuesday-1800 test-tuesday \
 | `FRONTEND_URL` | yes | Allowed CORS origin; also used for links in e-mails |
 | `RESEND_API_KEY` | no | Enables e-mails via Resend |
 | `FROM_EMAIL` | no | Sender address for e-mails |
+| `WORKER_WATCHDOG_INTERVAL_SECONDS` | no | Interval of the worker heartbeat check (default `300`, `0` disables it) |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | no | Enable Web Push reminders |
 
 ### Worker

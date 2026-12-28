@@ -1,3 +1,5 @@
+import os
+import threading
 from datetime import date, datetime, time, timezone
 from zoneinfo import ZoneInfo
 
@@ -828,7 +830,6 @@ def test_refresh_fehler_verhindert_buchung_nicht(db_session, lead):
 
 
 def test_haengender_refresh_verzoegert_buchung_nicht(db_session, lead):
-    import threading
     _job(db_session)
     release = threading.Event()
 
@@ -919,7 +920,6 @@ def test_dauerhafte_ablehnung_ergibt_ein_log_und_eine_mail(db_session, lead):
 # --- Parallelität ---
 
 def test_elf_jobs_warten_gleichzeitig(db_session, session_factory, mocker):
-    import threading
     _user(db_session)
     for i in range(11):
         _job(db_session, jid=f"p{i}")
@@ -951,3 +951,52 @@ def test_main_passt_db_pool_an(mocker):
     configure = mocker.patch("worker.worker.configure_pool")
     mocker.patch("worker.worker.run", side_effect=lambda now: configure.assert_called_once_with(30))
     main()
+
+
+# --- Heartbeat ---
+
+def test_run_schreibt_heartbeat(db_session, lead):
+    from backend.models.worker_heartbeat import WorkerHeartbeat
+    _job(db_session)
+    lead.run()
+
+    hb = db_session.get(WorkerHeartbeat, "worker")
+    assert hb.last_started_at.replace(tzinfo=timezone.utc) == _utc(LEAD_START)
+    # Ende in Echtzeit: der Lauf hat bis zur Öffnung gewartet
+    assert hb.last_finished_at.replace(tzinfo=timezone.utc) == T
+    assert hb.last_job_count == 1
+
+
+def test_heartbeat_fehler_verhindert_buchung_nicht(db_session, lead, mocker):
+    # z.B. neues Worker-Image läuft, bevor das Backend die Migration eingespielt hat
+    _job(db_session)
+    mocker.patch("worker.worker.record_start", side_effect=RuntimeError("no such table"))
+    mocker.patch("worker.worker.record_finish", side_effect=RuntimeError("no such table"))
+    lead.run()
+    assert lead.calls == [T]
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL"), reason="FOR UPDATE SKIP LOCKED nur auf PostgreSQL")
+def test_paralleler_lauf_ueberspringt_geclaimten_job(db_session, session_factory, mocker):
+    _user(db_session)
+    _job(db_session)
+    mocker.patch("worker.worker.decrypt", return_value="pass")
+    booking = threading.Event()
+    release = threading.Event()
+
+    def blocking_book(**_kwargs):
+        booking.set()
+        assert release.wait(10)
+        return {"status": "success", "order_id": "o"}
+
+    book = mocker.patch("worker.worker.book_session", side_effect=blocking_book)
+    a = threading.Thread(target=process_job, args=("j1", DEFAULT_NEXT_RUN, session_factory, []))
+    a.start()
+    try:
+        assert booking.wait(10)
+        process_job("j1", DEFAULT_NEXT_RUN, session_factory, [])  # zweiter Worker
+        assert book.call_count == 1
+    finally:
+        release.set()
+        a.join(10)
+    assert db_session.query(BookingLog).count() == 1

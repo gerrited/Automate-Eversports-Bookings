@@ -28,7 +28,8 @@ from backend.eversports import (
     PreparedBooking, SlotNotFound, book_session, cancel_booking, copy_prepared, fetch_upcoming_bookings,
     find_slot, prepare_booking,
 )
-from backend.core.schedule import compute_next_run
+from backend.core.heartbeat import record_finish, record_start
+from backend.core.schedule import class_date_for_run, compute_next_run
 from worker.email import send_booking_failure_email, send_admin_booking_failure_email, send_debug_cancel_failure_email, send_waitlist_notification
 from backend.models.push_subscription import PushSubscription
 from worker.notifications import send_push_notifications
@@ -69,12 +70,6 @@ def already_booked(db: Session, job: BookingJob, target_date: date) -> bool:
         .first()
         is not None
     )
-
-
-def _target_date(job: BookingJob, scheduled_at: datetime) -> date:
-    """Leitet sich vom geplanten Lauf ab — bei Nachholläufen bleibt so das
-    ursprünglich gemeinte Kursdatum erhalten."""
-    return scheduled_at.astimezone(BERLIN).date() + timedelta(days=job.days_in_advance)
 
 
 def _booking_args(job: BookingJob, user: User, password: str, target_date: date) -> dict:
@@ -153,7 +148,7 @@ def _prepare_upcoming(job_id: str, now: datetime, session_factory, clock: Clock)
         try:
             user = db.query(User).filter(User.id == job.user_id).one()
             password = decrypt(user.encrypted_password, aad=user.eversports_user_id)
-            upcoming.booking_args = _booking_args(job, user, password, _target_date(job, scheduled_at))
+            upcoming.booking_args = _booking_args(job, user, password, class_date_for_run(scheduled_at, job.days_in_advance))
         except Exception as exc:
             log.warning("Job %s: Vorbereitung fehlgeschlagen — %s", job_id, exc)
     finally:
@@ -234,7 +229,9 @@ def process_job(
         # denselben Termin erneut einplanen.
         now = max(now, scheduled_at)
 
-        target_date = _target_date(job, scheduled_at)
+        # target_date leitet sich vom geplanten Lauf ab — bei Nachholläufen
+        # bleibt so das ursprünglich gemeinte Kursdatum erhalten
+        target_date = class_date_for_run(scheduled_at, job.days_in_advance)
         log.info("Job %s: due for %s (geplant %s)", job.id, target_date, scheduled_at)
 
         class_start = datetime.combine(target_date, job.target_time, tzinfo=BERLIN)
@@ -332,10 +329,16 @@ def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None
     if session_factory is None:
         session_factory = SessionLocal
 
+    clock = clock or Clock()
     now = _normalize_now(now)
     now_utc = now.astimezone(timezone.utc)
     db = session_factory()
     try:
+        try:
+            record_start(db, now_utc)
+        except Exception as exc:
+            db.rollback()
+            log.error("Heartbeat (Start) konnte nicht geschrieben werden: %s", exc)
         due_jobs = (
             db.query(BookingJob.id, BookingJob.next_run_at)
             .join(User, BookingJob.user_id == User.id)
@@ -365,6 +368,15 @@ def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None
                 log.error("Job %s: unhandled thread error — %s", futures[future], exc)
 
     _run_push_notifications(now, session_factory)
+
+    db = session_factory()
+    try:
+        # Ende in Echtzeit (nicht `now`): ein Lauf wartet ggf. auf die Öffnung
+        record_finish(db, max(now_utc, clock.now()), len(due_job_ids))
+    except Exception as exc:
+        log.error("Heartbeat (Ende) konnte nicht geschrieben werden: %s", exc)
+    finally:
+        db.close()
 
 
 def _run_push_notifications(now: datetime, session_factory) -> None:
