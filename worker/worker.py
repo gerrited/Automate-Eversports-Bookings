@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from backend.db import SessionLocal
+from backend.db import SessionLocal, configure_pool
 from backend.models.booking_job import BookingJob
 from backend.models.booking_log import BookingLog
 from backend.models.user import User
@@ -42,7 +42,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 BERLIN = ZoneInfo("Europe/Berlin")
-MAX_WORKERS = 10
+MAX_WORKERS = 30
 
 
 def _normalize_now(now: datetime) -> datetime:
@@ -305,9 +305,8 @@ def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None
     now_utc = now.astimezone(timezone.utc)
     db = session_factory()
     try:
-        due_job_ids = [
-            row.id
-            for row in db.query(BookingJob.id)
+        due_jobs = (
+            db.query(BookingJob.id, BookingJob.next_run_at)
             .join(User, BookingJob.user_id == User.id)
             .filter(
                 BookingJob.enabled.is_(True),
@@ -315,7 +314,10 @@ def run(now: datetime, session_factory=None, clock: Clock | None = None) -> None
                 or_(BookingJob.next_run_at.is_(None), BookingJob.next_run_at <= now_utc + LOOKAHEAD),
             )
             .all()
-        ]
+        )
+        # Anstehende Jobs zuerst: nur bei ihnen zählt jede Sekunde
+        due_jobs.sort(key=lambda row: row.next_run_at is None or _as_utc(row.next_run_at) <= now_utc)
+        due_job_ids = [row.id for row in due_jobs]
         admin_emails = [
             u.email for u in db.query(User).filter(User.role == "admin", User.active.is_(True)).all()
         ]
@@ -357,6 +359,7 @@ def _run_push_notifications(now: datetime, session_factory) -> None:
 
 
 def main() -> None:
+    configure_pool(MAX_WORKERS)
     run(datetime.now(BERLIN))
 
 

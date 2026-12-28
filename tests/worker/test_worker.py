@@ -140,8 +140,8 @@ def test_process_job_deletes_one_time_job_after_success(db_session, session_fact
 
 # --- MAX_WORKERS ---
 
-def test_max_workers_is_10():
-    assert MAX_WORKERS == 10
+def test_max_workers_is_30():
+    assert MAX_WORKERS == 30
 
 
 # --- run (parallel) ---
@@ -843,3 +843,40 @@ def test_dauerhafte_ablehnung_ergibt_ein_log_und_eine_mail(db_session, lead):
     lead.run()
     assert db_session.query(BookingLog).count() == 1
     lead.send_failure.assert_called_once()
+
+
+# --- Parallelität ---
+
+def test_elf_jobs_warten_gleichzeitig(db_session, session_factory, mocker):
+    import threading
+    _user(db_session)
+    for i in range(11):
+        _job(db_session, jid=f"p{i}")
+    barrier = threading.Barrier(11)
+    passed = []
+
+    def fake_process(job_id, *args):
+        barrier.wait(timeout=5)
+        passed.append(job_id)
+
+    mocker.patch("worker.worker.process_job", side_effect=fake_process)
+    run(LEAD_START, session_factory)
+    assert len(passed) == 11
+
+
+def test_anstehende_jobs_vor_ueberfaelligen(db_session, session_factory, mocker):
+    _user(db_session)
+    _job(db_session, jid="overdue", next_run=datetime(2026, 4, 10, 17, 0))
+    _job(db_session, jid="upcoming")
+    order = []
+    mocker.patch("worker.worker.MAX_WORKERS", 1)
+    mocker.patch("worker.worker.process_job", side_effect=lambda job_id, *args: order.append(job_id))
+    run(LEAD_START, session_factory)
+    assert order == ["upcoming", "overdue"]
+
+
+def test_main_passt_db_pool_an(mocker):
+    from worker.worker import main
+    configure = mocker.patch("worker.worker.configure_pool")
+    mocker.patch("worker.worker.run", side_effect=lambda now: configure.assert_called_once_with(30))
+    main()
