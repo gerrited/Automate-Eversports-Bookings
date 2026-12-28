@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import MagicMock, patch
-from backend.eversports import join_waitlist, PlatformError
+from backend.eversports import BookingRejected, join_waitlist, PlatformError
 
 
 def test_join_waitlist_returns_id_on_success():
@@ -107,7 +107,7 @@ def test_book_session_raises_on_other_cart_errors(mocker):
     }
     mocker.patch("backend.eversports.client._gql", return_value=cart_response)
 
-    with pytest.raises(PlatformError, match="Cart creation failed"):
+    with pytest.raises(BookingRejected, match="Cart creation failed"):
         book_session(
             email="a@b.com",
             password="pw",

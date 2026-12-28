@@ -140,8 +140,8 @@ def test_process_job_deletes_one_time_job_after_success(db_session, session_fact
 
 # --- MAX_WORKERS ---
 
-def test_max_workers_is_10():
-    assert MAX_WORKERS == 10
+def test_max_workers_is_30():
+    assert MAX_WORKERS == 30
 
 
 # --- run (parallel) ---
@@ -671,3 +671,283 @@ def test_run_calls_push_notifications_for_subscribed_users(db_session, session_f
         run(now, session_factory)
         mock_fetch.assert_called_once_with("push@example.com", "secret")
         mock_notify.assert_called_once()
+
+
+# --- Vorlauf: vorbereiten, warten, pünktlich buchen ---
+
+import pytest
+import requests
+from datetime import timedelta
+from types import SimpleNamespace
+
+from backend.eversports import BookingRejected, PreparedBooking, SlotNotFound
+from tests.worker.conftest import FakeClock
+
+T = _utc(DEFAULT_NEXT_RUN)
+LEAD_START = datetime(2026, 4, 10, 17, 59)
+
+
+@pytest.fixture
+def lead(db_session, session_factory, mocker):
+    """Worker startet um 17:59; der Job öffnet um 18:00. Eversports ist gemockt."""
+    _user(db_session)
+    clock = FakeClock(_utc(LEAD_START))
+    calls, prepare_times, booked = [], [], []
+    prepared = PreparedBooking(
+        session=requests.Session(), facility_id="73041", target_date=date(2026, 4, 14),
+        target_time="18:00", class_name="CrossFit", event_type="class", bookable_item_id="u1",
+    )
+
+    def fake_prepare(**kwargs):
+        prepare_times.append(clock.now())
+        return prepared
+
+    def fake_book(_prepared):
+        calls.append(clock.now())
+        booked.append(_prepared.bookable_item_id)
+        return {"status": "success", "order_id": "ord", "event_type": "class"}
+
+    mocker.patch("worker.worker.decrypt", return_value="pass")
+    ns = SimpleNamespace(
+        clock=clock, calls=calls, prepare_times=prepare_times, prepared=prepared, booked=booked,
+        fake_prepare=fake_prepare, session_factory=session_factory,
+        prepare=mocker.patch("worker.worker.prepare_booking", side_effect=fake_prepare),
+        find_slot=mocker.patch("worker.worker.find_slot"),
+        book=mocker.patch("worker.punctual.book_prepared", side_effect=fake_book),
+        book_session=mocker.patch("worker.worker.book_session"),
+        send_failure=mocker.patch("worker.worker.send_booking_failure_email"),
+    )
+    ns.run = lambda now=LEAD_START: run(now, session_factory, clock)
+    return ns
+
+
+def _change_on_first_find_slot(lead, change):
+    """Simuliert eine Änderung durch den Nutzer, während der Worker wartet."""
+    def side_effect(*args, **kwargs):
+        if lead.find_slot.call_count == 1:
+            db = lead.session_factory()
+            change(db)
+            db.commit()
+            db.close()
+    lead.find_slot.side_effect = side_effect
+
+
+def test_vorlauf_bucht_puenktlich_und_genau_einmal(db_session, lead):
+    _job(db_session)
+    lead.run()
+    lead.run(datetime(2026, 4, 10, 18, 14))
+
+    assert lead.calls == [T]
+    lead.book_session.assert_not_called()
+    log = db_session.query(BookingLog).one()
+    assert log.target_date == date(2026, 4, 14)
+    db_session.expire_all()
+    next_run_at = db_session.query(BookingJob).one().next_run_at
+    assert next_run_at.replace(tzinfo=timezone.utc) == _utc(datetime(2026, 4, 17, 18, 0))
+
+
+def test_job_jenseits_des_vorlaufs_bleibt_liegen(db_session, lead):
+    _job(db_session, next_run=LEAD_START + timedelta(seconds=91))
+    lead.run()
+    lead.prepare.assert_not_called()
+    lead.book.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["deleted", "disabled", "moved", "user_inactive"])
+def test_aenderung_waehrend_des_wartens_verhindert_buchung(db_session, lead, change):
+    _job(db_session)
+
+    def apply(db):
+        job = db.query(BookingJob).one()
+        if change == "deleted":
+            db.delete(job)
+        elif change == "disabled":
+            job.enabled = False
+        elif change == "moved":
+            job.next_run_at = _utc(datetime(2026, 4, 11, 18, 0))
+        else:
+            db.query(User).one().active = False
+
+    _change_on_first_find_slot(lead, apply)
+    lead.run()
+
+    lead.prepare.assert_called_once()
+    lead.book.assert_not_called()
+    lead.book_session.assert_not_called()
+    assert db_session.query(BookingLog).count() == 0
+
+
+def test_geaenderter_kurs_wird_neu_vorbereitet(db_session, lead):
+    _job(db_session)
+
+    def apply(db):
+        db.query(BookingJob).one().class_name = "Yoga"
+
+    _change_on_first_find_slot(lead, apply)
+    lead.run()
+
+    assert lead.prepare.call_count == 2
+    assert lead.prepare.call_args.kwargs["class_name"] == "Yoga"
+    assert lead.calls == [T]
+
+
+def test_fehlgeschlagene_vorbereitung_wird_ab_t_wiederholt(db_session, lead):
+    _job(db_session)
+
+    def flaky(**kwargs):
+        result = lead.fake_prepare(**kwargs)
+        if len(lead.prepare_times) == 1:
+            raise requests.Timeout()
+        return result
+
+    lead.prepare.side_effect = flaky
+    lead.run()
+
+    assert lead.prepare_times[1] == T
+    assert db_session.query(BookingLog).one().status == "success"
+
+
+def test_langsamer_login_bucht_sofort(db_session, lead):
+    _job(db_session)
+
+    def slow(**kwargs):
+        lead.clock.sleep(63)
+        return lead.prepared
+
+    lead.prepare.side_effect = slow
+    lead.run()
+    assert lead.calls == [T + timedelta(seconds=3)]
+
+
+def test_refresh_fehler_verhindert_buchung_nicht(db_session, lead):
+    _job(db_session)
+    lead.find_slot.side_effect = [None, requests.Timeout()]
+    lead.run()
+    assert lead.find_slot.call_args.kwargs["timeout"] == 3
+    assert lead.calls == [T]
+
+
+def test_haengender_refresh_verzoegert_buchung_nicht(db_session, lead):
+    import threading
+    _job(db_session)
+    release = threading.Event()
+
+    def slow_refresh(prepared, **kwargs):
+        if lead.find_slot.call_count == 2:
+            release.wait(5)
+            prepared.bookable_item_id = "zu-spaet"
+
+    lead.find_slot.side_effect = slow_refresh
+    original_wait = lead.clock.wait_for
+
+    def wait_for(event, seconds):
+        lead.clock.hang = True
+        return original_wait(event, seconds)
+
+    lead.clock.wait_for = wait_for
+    try:
+        lead.run()
+    finally:
+        release.set()
+    assert lead.calls == [T]
+    assert lead.booked == ["u1"]
+
+
+def test_refresh_uebernimmt_neue_slot_id(db_session, lead):
+    _job(db_session)
+
+    def refresh(prepared, **kwargs):
+        if lead.find_slot.call_count == 2:
+            prepared.bookable_item_id = "u2"
+
+    lead.find_slot.side_effect = refresh
+    lead.run()
+    assert lead.booked == ["u2"]
+
+
+def test_refresh_ohne_slot_erzwingt_neue_suche(db_session, lead):
+    _job(db_session)
+
+    def refresh(prepared, **kwargs):
+        if lead.find_slot.call_count == 2:
+            prepared.bookable_item_id = None
+            raise SlotNotFound("weg")
+
+    lead.find_slot.side_effect = refresh
+    lead.run()
+    assert lead.booked == [None]
+
+
+def test_verschobener_kurstag_bei_gleichem_lauf_wird_neu_vorbereitet(db_session, lead):
+    # Di/4 Tage → Mi/5 Tage: next_run_at bleibt gleich, der Kurstag nicht
+    _job(db_session)
+
+    def apply(db):
+        job = db.query(BookingJob).one()
+        job.weekday, job.days_in_advance = 2, 5
+
+    _change_on_first_find_slot(lead, apply)
+    lead.run()
+
+    assert lead.prepare.call_count == 2
+    assert lead.prepare.call_args.kwargs["target_date"] == date(2026, 4, 15)
+    assert db_session.query(BookingLog).one().target_date == date(2026, 4, 15)
+
+
+def test_vorlauf_ohne_vorlauftage_gilt_als_verpasst(db_session, lead):
+    _job(db_session, weekday=4, days=0)
+    lead.run()
+    lead.book.assert_not_called()
+    assert "verpasst" in db_session.query(BookingLog).one().message.lower()
+
+
+def test_einmaliger_job_wird_nach_puenktlicher_buchung_geloescht(db_session, lead):
+    _job(db_session, one_time=True)
+    lead.run()
+    assert lead.calls == [T]
+    assert db_session.query(BookingJob).count() == 0
+
+
+def test_dauerhafte_ablehnung_ergibt_ein_log_und_eine_mail(db_session, lead):
+    _job(db_session)
+    lead.book.side_effect = BookingRejected("zu früh")
+    lead.run()
+    assert db_session.query(BookingLog).count() == 1
+    lead.send_failure.assert_called_once()
+
+
+# --- Parallelität ---
+
+def test_elf_jobs_warten_gleichzeitig(db_session, session_factory, mocker):
+    import threading
+    _user(db_session)
+    for i in range(11):
+        _job(db_session, jid=f"p{i}")
+    barrier = threading.Barrier(11)
+    passed = []
+
+    def fake_process(job_id, *args):
+        barrier.wait(timeout=5)
+        passed.append(job_id)
+
+    mocker.patch("worker.worker.process_job", side_effect=fake_process)
+    run(LEAD_START, session_factory)
+    assert len(passed) == 11
+
+
+def test_anstehende_jobs_vor_ueberfaelligen(db_session, session_factory, mocker):
+    _user(db_session)
+    _job(db_session, jid="overdue", next_run=datetime(2026, 4, 10, 17, 0))
+    _job(db_session, jid="upcoming")
+    order = []
+    mocker.patch("worker.worker.MAX_WORKERS", 1)
+    mocker.patch("worker.worker.process_job", side_effect=lambda job_id, *args: order.append(job_id))
+    run(LEAD_START, session_factory)
+    assert order == ["upcoming", "overdue"]
+
+
+def test_main_passt_db_pool_an(mocker):
+    from worker.worker import main
+    configure = mocker.patch("worker.worker.configure_pool")
+    mocker.patch("worker.worker.run", side_effect=lambda now: configure.assert_called_once_with(30))
+    main()

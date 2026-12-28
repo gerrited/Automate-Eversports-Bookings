@@ -7,6 +7,7 @@ Schwester-Module parsing.py und classify.py.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Optional
 
@@ -14,7 +15,7 @@ import requests
 
 from backend.core.status import BookingStatus
 from backend.eversports.classify import CartOutcome, classify_cart_errors
-from backend.eversports.errors import AuthFailed, PlatformError, SlotNotFound
+from backend.eversports.errors import AuthFailed, BookingRejected, PlatformError, SlotNotFound
 from backend.eversports.parsing import extract_facility_id, parse_calendar_slots, parse_upcoming_bookings
 
 log = logging.getLogger(__name__)
@@ -146,7 +147,20 @@ def eversports_login(email: str, password: str) -> Optional[dict]:
     }
 
 
-def book_session(
+@dataclass
+class PreparedBooking:
+    """Eingeloggte Session plus Kursdaten — alles, was vor der Öffnung erledigt werden kann."""
+
+    session: requests.Session
+    facility_id: str  # numerisch
+    target_date: date
+    target_time: str  # "HH:MM"
+    class_name: str
+    event_type: Optional[str] = None
+    bookable_item_id: Optional[str] = None
+
+
+def prepare_booking(
     email: str,
     password: str,
     target_date: date,
@@ -154,45 +168,58 @@ def book_session(
     facility_id: str,
     class_name: str,
     event_type: Optional[str] = None,
-) -> dict:
-    """
-    Full booking flow.
-    Returns {"status": BookingStatus.SUCCESS, "order_id": str, "event_type": str}
-          | {"status": BookingStatus.ALREADY_BOOKED, "order_id": None, "event_type": str}
-          | {"status": BookingStatus.WAITLIST, "order_id": None, "event_type": str}
-    Raises AuthFailed on login failure, SlotNotFound when class not found, PlatformError on booking error.
-
-    If event_type is given, only that type is queried (faster).
-    Otherwise all types (class, training, course) are tried in order.
-    """
+) -> PreparedBooking:
+    """Login und Studio-ID. Der Slot wird erst mit find_slot() gesucht."""
     login_result = eversports_login(email, password)
     if login_result is None:
         raise AuthFailed("Eversports login failed")
     session: requests.Session = login_result["session"]
+    return PreparedBooking(
+        session=session,
+        # Slug → numerische ID (mit auth. Session, Cloudflare-kompatibel)
+        facility_id=_resolve_facility_id(facility_id, session),
+        target_date=target_date,
+        target_time=target_time,
+        class_name=class_name,
+        event_type=event_type,
+    )
 
-    # Slug → numerische ID (mit auth. Session, Cloudflare-kompatibel)
-    numeric_facility_id = _resolve_facility_id(facility_id, session)
 
+def copy_prepared(prepared: PreparedBooking) -> PreparedBooking:
+    """Unabhängige Kopie mit eigener Session (gleiche Header und Cookies).
+
+    Für Zugriffe in einem zweiten Thread: requests.Session ist nicht threadsicher.
+    """
+    session = requests.Session()
+    session.headers.update(prepared.session.headers)
+    session.cookies.update(prepared.session.cookies)
+    return replace(prepared, session=session)
+
+
+def find_slot(prepared: PreparedBooking, timeout: float = TIMEOUT) -> None:
+    """Sucht den Slot im Kalender und setzt bookable_item_id und event_type.
+
+    Wirft SlotNotFound und verwirft eine bekannte ID, wenn der Slot fehlt.
+    Bei Netzwerk- und HTTP-Fehlern bleibt eine bekannte ID erhalten.
+    """
     # Fetch calendar for the week containing target_date.
     # If a known event_type is given, try it first — but fall back to other types
     # in case the session type changed (e.g. training → course).
-    week_start = target_date - timedelta(days=target_date.weekday())
+    week_start = prepared.target_date - timedelta(days=prepared.target_date.weekday())
     all_types = ("class", "training", "course")
-    if event_type:
-        event_types_to_try = (event_type, *[t for t in all_types if t != event_type])
+    if prepared.event_type:
+        event_types_to_try = (prepared.event_type, *[t for t in all_types if t != prepared.event_type])
     else:
         event_types_to_try = all_types
-    matches: list[str] = []
-    matched_event_type: str = event_type or "class"
     for et in event_types_to_try:
-        resp = session.get(
+        resp = prepared.session.get(
             CALENDAR_URL,
             params={
-                "facilityId": numeric_facility_id,
+                "facilityId": prepared.facility_id,
                 "startDate": week_start.isoformat(),
                 "activeEventType": et,
             },
-            timeout=TIMEOUT,
+            timeout=timeout,
         )
         if not resp.ok:
             raise _http_error(resp)
@@ -201,15 +228,30 @@ def book_session(
         except (KeyError, TypeError):
             continue  # facility doesn't offer this event type
 
-        matches = parse_calendar_slots(calendar_html, target_date, target_time, class_name)
+        matches = parse_calendar_slots(
+            calendar_html, prepared.target_date, prepared.target_time, prepared.class_name
+        )
         if matches:
-            matched_event_type = et
-            break
+            prepared.bookable_item_id = matches[0]
+            prepared.event_type = et
+            return
 
-    if not matches:
-        raise SlotNotFound(f"{class_name} {target_time} not found for {target_date}")
+    prepared.bookable_item_id = None
+    raise SlotNotFound(f"{prepared.class_name} {prepared.target_time} not found for {prepared.target_date}")
 
-    bookable_item_id = matches[0]
+
+def book_prepared(prepared: PreparedBooking) -> dict:
+    """
+    Bucht den vorbereiteten Slot; sucht ihn vorher, falls er noch unbekannt ist.
+    Returns {"status": BookingStatus.SUCCESS, "order_id": str, "event_type": str}
+          | {"status": BookingStatus.ALREADY_BOOKED, "order_id": None, "event_type": str}
+          | {"status": BookingStatus.WAITLIST, "order_id": None, "event_type": str}
+    Raises SlotNotFound when class not found, BookingRejected when the cart is refused
+    (both safe to retry), PlatformError on any other booking error.
+    """
+    if prepared.bookable_item_id is None:
+        find_slot(prepared)
+    session = prepared.session
 
     # Create cart
     cart_query = """
@@ -229,7 +271,7 @@ def book_session(
         session,
         "UseCartCreationHandlerCreateCartFromEventBookableItem",
         cart_query,
-        {"bookableItemId": bookable_item_id, "origin": "ORIGIN_MARKETPLACE", "clientMetadata": None},
+        {"bookableItemId": prepared.bookable_item_id, "origin": "ORIGIN_MARKETPLACE", "clientMetadata": None},
     )
     cart_result = data["createCartFromEventBookableItem"]
 
@@ -237,11 +279,11 @@ def book_session(
         messages = [e["message"] for e in cart_result["errors"]]
         outcome = classify_cart_errors(messages)
         if outcome is CartOutcome.ALREADY_BOOKED:
-            return {"status": BookingStatus.ALREADY_BOOKED, "order_id": None, "event_type": matched_event_type, "_session": session}
+            return {"status": BookingStatus.ALREADY_BOOKED, "order_id": None, "event_type": prepared.event_type, "_session": session}
         if outcome is CartOutcome.SLOT_FULL:
-            join_waitlist(session, bookable_item_id)
-            return {"status": BookingStatus.WAITLIST, "order_id": None, "event_type": matched_event_type, "_session": session}
-        raise PlatformError(f"Cart creation failed: {'; '.join(messages)}")
+            join_waitlist(session, prepared.bookable_item_id)
+            return {"status": BookingStatus.WAITLIST, "order_id": None, "event_type": prepared.event_type, "_session": session}
+        raise BookingRejected(f"Cart creation failed: {'; '.join(messages)}")
 
     cart_id = cart_result["id"]
 
@@ -262,10 +304,35 @@ def book_session(
         msgs = "; ".join(e["message"] for e in order_result["errors"])
         # Free sessions have no product assigned — booking is completed at cart level
         if any("product" in e["message"].lower() for e in order_result["errors"]):
-            return {"status": BookingStatus.SUCCESS, "order_id": cart_id, "event_type": matched_event_type, "_session": session}
+            return {"status": BookingStatus.SUCCESS, "order_id": cart_id, "event_type": prepared.event_type, "_session": session}
         raise PlatformError(f"Order creation failed: {msgs}")
 
-    return {"status": BookingStatus.SUCCESS, "order_id": order_result["id"], "event_type": matched_event_type, "_session": session}
+    return {"status": BookingStatus.SUCCESS, "order_id": order_result["id"], "event_type": prepared.event_type, "_session": session}
+
+
+def book_session(
+    email: str,
+    password: str,
+    target_date: date,
+    target_time: str,
+    facility_id: str,
+    class_name: str,
+    event_type: Optional[str] = None,
+) -> dict:
+    """Full booking flow: prepare_booking() + book_prepared().
+
+    Raises additionally AuthFailed on login failure.
+    If event_type is given, that type is queried first (faster).
+    """
+    return book_prepared(prepare_booking(
+        email=email,
+        password=password,
+        target_date=target_date,
+        target_time=target_time,
+        facility_id=facility_id,
+        class_name=class_name,
+        event_type=event_type,
+    ))
 
 
 def cancel_booking(

@@ -22,6 +22,7 @@ def test_bereits_gebucht(msg):
     "Diese Klasse ist ausgebucht",
     "Sold out",
     "There are no spots left",
+    "The maximum number of participants has been reached.",
 ])
 def test_ausgebucht(msg):
     assert classify_cart_errors([msg]) is CartOutcome.SLOT_FULL
