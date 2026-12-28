@@ -3,7 +3,9 @@ kind: CronJob
 metadata:
   name: eversports-worker
 spec:
-  schedule: "*/15 * * * *"
+  # Eine Minute vor jeder Viertelstunde: Der Worker bereitet vor und bucht pünktlich.
+  # Setzt ein Worker-Image mit Vorlauf voraus, sonst wird rund 14 Minuten zu spät gebucht.
+  schedule: "14,29,44,59 * * * *"
   timeZone: "Europe/Berlin"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3

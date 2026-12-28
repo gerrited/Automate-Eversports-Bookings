@@ -15,7 +15,7 @@ Das System wird in drei Container aufgeteilt, die auf dem bestehenden Kubernetes
 |---|---|---|
 | `frontend` | React + Vite + TypeScript, ausgeliefert via nginx | Deployment + Service + Ingress |
 | `backend` | Python 3.13, FastAPI, SQLAlchemy | Deployment + Service |
-| `worker` | Python 3.13, nutzt `backend/eversports/` und `backend/core/` | CronJob (`*/15 * * * *`) |
+| `worker` | Python 3.13, nutzt `backend/eversports/` und `backend/core/` | CronJob (`14,29,44,59 * * * *`) |
 
 Externe Abhängigkeiten:
 - **PostgreSQL** — extern gehostet (z.B. Supabase), verbunden via `DATABASE_URL` Secret

@@ -43,3 +43,13 @@ Eine Exception in einer Buchung bricht den Worker nicht ab. Jede Buchung ist in 
 - Ist die Eversports-API kurzzeitig nicht erreichbar, versucht der nächste Lauf (15 Minuten später) automatisch erneut (der fehlgeschlagene Log-Eintrag hat `status='failed'`, nicht `'success'`, sodass die Idempotenz-Prüfung den Retry nicht blockiert).
 - Der Worker benötigt Zugriff auf die Secrets `DATABASE_URL` und `ENCRYPTION_KEY` — er braucht weder `JWT_SECRET` noch `FRONTEND_URL`.
 - Manueller Trigger zum Testen: `kubectl create job --from=cronjob/eversports-worker worker-test-run`.
+
+## Nachtrag 2026-12-28: Vorlauf statt Start zur Öffnung
+
+Beliebte Kurse können wenige Sekunden nach der Öffnung ausgebucht sein. Der Worker startet deshalb eine Minute vor der Viertelstunde (`14,29,44,59 * * * *`), bereitet gleich fällige Jobs vor und bucht pünktlich. Lehnt Eversports den Warenkorb ab, wiederholt er den Versuch bis 20 s nach der Öffnung.
+
+Der ursprüngliche Zeitplan `*/15 * * * *` oben ist damit überholt. `concurrencyPolicy: Forbid` bleibt.
+
+Verworfen: ein dauerhaft laufender Worker (neuer Betriebsmodus mit Überwachung) und reine Beschleunigung des bestehenden Ablaufs (Pod-Start und Login blieben in der kritischen Zeit).
+
+Details: [Design](../superpowers/specs/2026-12-28-puenktliche-buchung-design.md)

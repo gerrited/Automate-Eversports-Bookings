@@ -1,6 +1,6 @@
 """
-Booking worker — runs as a Kubernetes CronJob every 15 minutes.
-Checks all enabled jobs and executes due bookings via Eversports API.
+Booking worker — runs as a Kubernetes CronJob one minute before every quarter hour.
+Prepares bookings that are about to open, books them on time and catches up on overdue ones.
 """
 from __future__ import annotations
 

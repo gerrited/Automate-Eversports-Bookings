@@ -109,7 +109,7 @@ Three containers run on Kubernetes (see [ADR-001](docs/adr/001-three-container-a
 | Container | Dockerfile | K8s resource | Purpose |
 |---|---|---|---|
 | `backend` | `Dockerfile.backend` | Deployment + Service | REST API; runs `alembic upgrade head` on start |
-| `worker` | `Dockerfile.worker` | CronJob (`*/15 * * * *`, `Europe/Berlin`, `concurrencyPolicy: Forbid`) | Executes due booking jobs for all users |
+| `worker` | `Dockerfile.worker` | CronJob (`14,29,44,59 * * * *`, `Europe/Berlin`, `concurrencyPolicy: Forbid`) | Executes due booking jobs for all users |
 | `frontend` | `Dockerfile.frontend` | Deployment + Service | nginx serves the SPA and proxies `/api/` to the backend |
 
 A fourth image, `cronjob` (`cronjob/book.py`, `Dockerfile.cronjob`), is the original single-user script and still works standalone — see [Legacy](#legacy-standalone-cronjob-single-user).
@@ -167,19 +167,19 @@ Example: class on **Thursday 18:00**, booking opens **4 days** before → the jo
 - Creating a job, changing `weekday` / `target_time` / `days_in_advance`, or re-enabling a job recalculates `next_run_at` (`backend/api/jobs.py`).
 - `next_run_at = NULL` means "not computed yet"; the worker initialises it without booking retroactively.
 
-### 3. Worker run (every 15 minutes)
+### 3. Worker run (every 15 minutes, one minute before the quarter hour)
 
-1. Select all enabled jobs of active users with `next_run_at <= now` and claim them with `FOR UPDATE SKIP LOCKED` (PostgreSQL), so overlapping runs never process the same job twice.
+1. Select all enabled jobs of active users with `next_run_at <= now + 90 s`. Jobs that are about to open are prepared first (login, slot lookup) without holding a lock. Every job is claimed with `FOR UPDATE SKIP LOCKED` (PostgreSQL), so overlapping runs never process the same job twice.
 2. Derive `target_date` from the **scheduled** run (`next_run_at`), never from `now`. Missed runs are caught up as long as the class is still in the future.
 3. Skip the slot if a terminal log (`success` / `waitlist`) already exists for that date.
-4. Decrypt the credentials and call `book_session()`:
-   login → find the slot in the facility calendar → create cart → confirm order.
+4. Book: login → find the slot in the facility calendar → create cart → confirm order.
+   Prepared jobs send the cart request right when booking opens (`worker/punctual.py`) and retry for up to 20 s if Eversports refuses the cart or the slot is not listed yet. Orders, HTTP errors and timeouts are never retried. Overdue jobs run immediately via `book_session()`.
    If the class is full, join the waitlist.
 5. Write a `booking_logs` entry with a `BookingStatus` (`success`, `already_booked`, `waitlist`, `failed`).
 6. Side effects: failure → e-mail to user and admins; waitlist → e-mail; debug job → cancel the booking immediately; one-time job → disable after success.
-7. **Always** advance `next_run_at` after an attempt — each slot is tried exactly once.
+7. **Always** advance `next_run_at` after an attempt — each slot is tried exactly once (including the retries above).
 
-Jobs are processed in parallel (thread pool, up to 10 workers). Afterwards the worker sends push reminders for upcoming appointments of users with a push subscription.
+Jobs are processed in parallel (thread pool, up to 30 workers). Afterwards the worker sends push reminders for upcoming appointments of users with a push subscription.
 
 ### 4. Calendar feed
 
@@ -244,7 +244,7 @@ DATABASE_URL=sqlite:///eversports.db \
   python -m worker.worker
 ```
 
-The worker processes all due jobs once and exits (in production the CronJob starts it every 15 minutes).
+The worker processes all due jobs once and exits (in production the CronJob starts it one minute before every quarter hour). Jobs opening within the next 90 seconds are included; the worker waits for them.
 
 ### Database migrations
 
@@ -378,6 +378,8 @@ kubectl rollout restart deployment/eversports-backend deployment/eversports-fron
 ```
 
 (The worker CronJob pulls the image on every run.)
+
+When upgrading from a version with the old quarter-hour schedule, wait until the new worker image is published **before** applying `k8s/worker-cronjob.yaml`. With the new schedule and the old image, bookings would run about 14 minutes late.
 
 ### Legacy: standalone CronJob (single-user)
 

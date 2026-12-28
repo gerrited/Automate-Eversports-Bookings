@@ -4,7 +4,7 @@
 
 * Benutzer planen mit dem Frontend Buchungen von Sportterminen bei der Plattform Eversports. Das Backend speichert die geplanten Buchungen in der Datenbank (Tabelle `booking_jobs`), der Worker führt sie aus.
 * Das Backend bietet eine Web API mit JWT-Authentifizierung (Details in `SECURITY.md`) und speichert Daten in PostgreSQL. Lokal wird SQLite verwendet.
-* Ein Worker (läuft als Kubernetes CronJob alle 15 Minuten) führt fällige Buchungen automatisch beim Anbieter (z.B. ein Fitnessstudio oder ein Sportverein) durch.
+* Ein Worker (läuft als Kubernetes CronJob alle 15 Minuten, jeweils eine Minute vor der Viertelstunde: `14,29,44,59 * * * *`) führt fällige Buchungen automatisch beim Anbieter (z.B. ein Fitnessstudio oder ein Sportverein) durch.
 * Der erste registrierte Benutzer wird automatisch Admin. Weitere Benutzer müssen von einem Admin freigeschaltet werden.
 * Das `debug`-Flag auf einer Buchung aktiviert den Testmodus: die Buchung wird direkt nach Ausführung wieder storniert. Nur für Admins sichtbar.
 
@@ -14,12 +14,14 @@ Diese Regeln müssen bei Änderungen erhalten bleiben:
 
 ### Scheduling (`next_run_at`)
 
-* Fälligkeit ist **Datenmodell, kein Zeitvergleich**: Jeder Job trägt seinen nächsten Lauf in `booking_jobs.next_run_at` (UTC). Der Worker wählt Jobs per `next_run_at <= now` und claimt sie mit `FOR UPDATE SKIP LOCKED` (greift nur auf PostgreSQL; SQLite kennt kein `FOR UPDATE`).
+* Fälligkeit ist **Datenmodell, kein Zeitvergleich**: Jeder Job trägt seinen nächsten Lauf in `booking_jobs.next_run_at` (UTC). Der Worker wählt Jobs per `next_run_at <= now + 90 s` (`LOOKAHEAD` in `worker/punctual.py`) und claimt sie mit `FOR UPDATE SKIP LOCKED` (greift nur auf PostgreSQL; SQLite kennt kein `FOR UPDATE`).
 * `compute_next_run()` in `backend/core/schedule.py` ist die einzige Stelle, die Lauf-Zeitpunkte berechnet (Europe/Berlin, DST-fest). Semantik: Lauf um `target_time` an dem Tag, der `days_in_advance` Tage vor dem Kurstag (`weekday`) liegt.
 * **Jeder Code-Pfad, der einen Job anlegt oder Scheduling-Felder (`weekday`, `target_time`, `days_in_advance`) ändert oder einen Job reaktiviert, muss `next_run_at` neu berechnen** (siehe `backend/api/jobs.py`).
 * `next_run_at = NULL` heißt „noch nicht berechnet": Der Worker initialisiert solche Jobs beim nächsten Lauf, ohne rückwirkend zu buchen.
 * Verpasste Läufe werden nachgeholt, solange der Kurstermin in der Zukunft liegt; `target_date` leitet sich vom **geplanten** Lauf ab (`next_run_at`), nie von `now`.
-* Nach jedem Verarbeitungsversuch (Erfolg, Fehler, already_booked, verpasst) wird `next_run_at` weitergeschaltet — ein Slot wird genau einmal versucht.
+* Gleich fällige Jobs bereitet der Worker **ohne DB-Lock und ohne offene Session** vor (Login, Kurssuche), claimt sie erst 2 s vor `next_run_at` und bucht pünktlich. Beim Claim werden Job und Nutzer neu geprüft; Änderungen während des Wartens gewinnen.
+* Nach jedem Verarbeitungsversuch (Erfolg, Fehler, already_booked, verpasst) wird `next_run_at` weitergeschaltet, und zwar mit `compute_next_run(after=max(now, scheduled_at))`. Mit `now` allein würde ein Lauf im Vorlauf denselben Termin erneut einplanen.
+* Ein Slot wird genau einmal versucht. Ein Versuch umfasst bei gleich fälligen Jobs Wiederholungen bis 20 s nach der Öffnung, aber nur bei `BookingRejected` und `SlotNotFound`. Bestellung, HTTP-Fehler und Timeouts werden **nie** wiederholt (Gefahr von Doppelbuchungen).
 
 ### Status & Verschlüsselung
 
